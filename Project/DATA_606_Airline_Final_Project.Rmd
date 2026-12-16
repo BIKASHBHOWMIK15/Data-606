@@ -1,0 +1,396 @@
+---
+title: "Route Distance and Passenger Traffic in U.S. Domestic Airline Records"
+author: "Bikash Bhowmik"
+date: "10-Dec-2026"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    theme: flatly
+    highlight: tango
+    code_folding: hide
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+subtitle: DATA 606 Final Project
+---
+
+```{css, echo=FALSE}
+/* Two-pane layout: contents on the left, report on the right */
+.main-container { max-width: 1500px; }
+#TOC {
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  border-radius: 6px;
+  font-size: 14px;
+}
+.tocify .list-group-item.active, .tocify .list-group-item.active:hover {
+  background-color: #2c3e50;
+  border-color: #2c3e50;
+}
+.section.level1 { padding-top: 10px; }
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = "center", fig.width = 8, fig.height = 4.5)
+library(tidyverse)
+library(scales)
+library(kableExtra)
+library(broom)
+```
+
+```{r analysis, include=FALSE}
+# ---- All numbers quoted in the text are computed here, so the text always matches the output ----
+study_year <- 2026   # study period stated in the approved proposal (January-July); change here if the year is different
+
+data_url <- "https://raw.githubusercontent.com/BIKASHBHOWMIK15/Data-606/main/Project/flights_data_clean.csv"
+flights_raw <- readr::read_csv(data_url, show_col_types = FALSE)
+
+fmt_p <- function(p) ifelse(p < 0.001, "< 0.001", paste0("= ", sprintf("%.3f", p)))
+fmt_n <- function(x) format(round(x), big.mark = ",")
+strength <- function(r) as.character(cut(abs(r), breaks = c(-Inf, 0.1, 0.3, 0.5, Inf),
+                                         labels = c("negligible", "weak", "moderate", "strong")))
+direction <- function(x) ifelse(x < 0, "negative", "positive")
+
+flights <- flights_raw %>%
+  mutate(
+    passengers   = as.numeric(passengers),
+    distance     = as.numeric(distance),
+    month        = as.integer(month),
+    carrier_type = factor(tolower(trimws(carrier_type)),
+                          levels = c("major carriers", "national carriers", "regional carriers")),
+    month_name   = factor(month.abb[month], levels = month.abb[1:7]),   # built from the month number, so text spelling cannot break it
+    distance_100 = distance / 100
+  ) %>%
+  filter(!is.na(passengers), !is.na(distance), !is.na(carrier_type), !is.na(month_name),
+         passengers >= 0, distance > 0)
+flights_pos <- flights %>% filter(passengers > 0)
+n_raw   <- nrow(flights_raw)
+n_total <- nrow(flights)
+n_pos   <- nrow(flights_pos)
+n_zero  <- n_total - n_pos
+log_note <- ifelse(n_zero > 0,
+                   paste0(" Records with zero passengers (", fmt_n(n_zero), ") are left out of the log-scale analyses."),
+                   "")
+pass_min <- min(flights$passengers); pass_max <- max(flights$passengers)
+
+# ---- Primary question: distance and passengers ----
+pear  <- cor.test(flights$distance, flights$passengers, method = "pearson")
+spear <- suppressWarnings(cor.test(flights$distance, flights$passengers, method = "spearman", exact = FALSE))
+m1 <- lm(passengers ~ distance_100, data = flights)
+m1_tab <- broom::tidy(m1, conf.int = TRUE)
+slope100 <- coef(m1)[["distance_100"]]
+r2_m1 <- summary(m1)$r.squared
+resid_min <- min(resid(m1)); resid_max <- max(resid(m1))
+
+# ---- Extended model: distance + carrier type + month ----
+m2 <- lm(passengers ~ distance_100 + carrier_type + month_name, data = flights)
+m2_tab <- broom::tidy(m2, conf.int = TRUE)
+r2_m2  <- summary(m2)$r.squared
+adj_m2 <- summary(m2)$adj.r.squared
+d1 <- drop1(m2, test = "F")
+F_carrier <- d1["carrier_type", "F value"]; p_carrier <- d1["carrier_type", "Pr(>F)"]
+F_month   <- d1["month_name", "F value"];   p_month   <- d1["month_name", "Pr(>F)"]
+F_dist    <- d1["distance_100", "F value"]; p_dist    <- d1["distance_100", "Pr(>F)"]
+m3 <- lm(log(passengers) ~ distance_100 + carrier_type + month_name, data = flights_pos)
+m3_tab <- broom::tidy(m3, conf.int = TRUE)
+r2_m3 <- summary(m3)$r.squared
+dist_pct <- (exp(coef(m3)[["distance_100"]]) - 1) * 100
+
+# ---- Carrier type comparison (log scale ANOVA, Tukey, Kruskal-Wallis) ----
+carrier_tab <- flights %>%
+  group_by(carrier_type) %>%
+  summarise(records = n(), mean_passengers = mean(passengers), sd_passengers = sd(passengers),
+            median_passengers = median(passengers), IQR_passengers = IQR(passengers),
+            mean_distance = mean(distance), .groups = "drop") %>%
+  mutate(record_share = records / sum(records))
+top_carrier <- gsub(" carriers", "", as.character(carrier_tab$carrier_type[which.max(carrier_tab$mean_passengers)]))
+low_carrier <- gsub(" carriers", "", as.character(carrier_tab$carrier_type[which.min(carrier_tab$mean_passengers)]))
+aov_car <- aov(log(passengers) ~ carrier_type, data = flights_pos)
+sm_car  <- summary(aov_car)[[1]]
+car_F <- sm_car[["F value"]][1]; car_p <- sm_car[["Pr(>F)"]][1]
+car_df1 <- sm_car[["Df"]][1]; car_df2 <- sm_car[["Df"]][2]
+car_eta2 <- sm_car[["Sum Sq"]][1] / sum(sm_car[["Sum Sq"]])
+tukey <- TukeyHSD(aov_car)$carrier_type %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("comparison") %>%
+  mutate(pct_diff = (exp(diff) - 1) * 100, pct_low = (exp(lwr) - 1) * 100, pct_high = (exp(upr) - 1) * 100)
+kw_car <- kruskal.test(passengers ~ carrier_type, data = flights)
+
+# ---- Month comparison ----
+month_tab <- flights %>%
+  group_by(month_name) %>%
+  summarise(records = n(), mean_passengers = mean(passengers), median_passengers = median(passengers), .groups = "drop")
+aov_mon <- aov(log(passengers) ~ month_name, data = flights_pos)
+sm_mon  <- summary(aov_mon)[[1]]
+mon_F <- sm_mon[["F value"]][1]; mon_p <- sm_mon[["Pr(>F)"]][1]
+mon_df1 <- sm_mon[["Df"]][1]; mon_df2 <- sm_mon[["Df"]][2]
+mon_eta2 <- sm_mon[["Sum Sq"]][1] / sum(sm_mon[["Sum Sq"]])
+kw_mon <- kruskal.test(passengers ~ month_name, data = flights)
+
+# ---- Records per month (chi-square goodness of fit) ----
+k_months <- nrow(month_tab)
+gof   <- chisq.test(month_tab$records, p = rep(1 / k_months, k_months))
+gof_w <- sqrt(unname(gof$statistic) / n_total)
+low_month  <- as.character(month_tab$month_name[which.min(month_tab$records)])
+high_month <- as.character(month_tab$month_name[which.max(month_tab$records)])
+```
+
+# Abstract
+
+This project asks whether route distance is associated with reported passenger traffic in U.S. domestic airline records for January to July `r study_year`. The data are `r fmt_n(n_total)` carrier-route-month records from the Bureau of Transportation Statistics (BTS) T-100 Domestic Market file, in a cleaned version hosted in a public GitHub repository; each record reports passengers (from `r pass_min` to `r fmt_n(pass_max)`) and route distance. Distance and passengers have a statistically significant but `r strength(pear$estimate)` `r direction(pear$estimate)` correlation (Pearson r = `r sprintf("%.3f", pear$estimate)`, 95% CI `r sprintf("%.3f", pear$conf.int[1])` to `r sprintf("%.3f", pear$conf.int[2])`, p `r fmt_p(pear$p.value)`; Spearman rho = `r sprintf("%.3f", spear$estimate)`). In simple linear regression, each additional 100 miles is associated with `r sprintf("%.1f", abs(slope100))` `r ifelse(slope100 < 0, "fewer", "more")` passengers per record, and distance explains only `r sprintf("%.1f", 100 * r2_m1)`% of the variation in passengers. Adding carrier type and month raises R-squared to `r sprintf("%.3f", r2_m2)`; carrier type contributes `r ifelse(F_carrier > F_month, "more than month", "less than month")`, with passengers per record highest for `r top_carrier` carriers. We reject the null hypothesis of no linear association, but the relationship is too weak to predict passenger counts well. Because the data are observational, repeated across months, and limited to records with `r pass_min` to `r fmt_n(pass_max)` passengers, the results describe associations in this dataset and not causes. Carrier type explains more of the variation than distance does, and factors not measured here, such as airport size and route demand, are likely to matter as well.
+
+# Overview
+
+This report follows the approved project proposal. The main question is whether route distance is associated with the number of passengers reported for an airline record. Carrier type and reporting month are used as additional explanatory variables and for descriptive comparisons.
+
+# Context on the Data
+
+The data come from the T-100 Domestic Market (U.S. Carriers) file of the Bureau of Transportation Statistics (BTS), which reports monthly passenger, freight, and mail counts for each carrier and origin-destination market. This project uses secondary data: the BTS records were collected before this study, and the researcher did not assign airlines to routes, change route distances, or collect information from passengers. The cleaned CSV analyzed here is stored in the researcher's public GitHub repository (Bhowmik, 2026), which hosts the version used for analysis and should not be confused with the organization that originally collected the data. The CSV has no year column; the study period (January to July `r study_year`) comes from the repository description.
+
+Each **case** is an airline reporting record for one carrier and one route in one month. A case is not a single aircraft departure, so counts of records are not counts of flights. The imported file has `r fmt_n(n_raw)` records and the analysis file has `r fmt_n(n_total)` records after removing records with missing values, negative passengers, or non-positive distances (`r fmt_n(n_raw - n_total)` records removed). This is an **observational study**, so the results can describe associations but cannot establish cause and effect.
+
+# Variables
+
+```{r }
+library(knitr)
+
+variables <- data.frame(
+  `Variable Role` = c(
+    "Response Variable",
+    "Primary Explanatory Variable",
+    "Additional Explanatory Variable",
+    "Additional Explanatory Variable"
+  ),
+  `Variable Name` = c(
+    "passengers",
+    "distance",
+    "carrier_type",
+    "month_name"
+  ),
+  `Data Type` = c(
+    "Numerical",
+    "Numerical",
+    "Categorical (3 levels)",
+    "Categorical (7 levels)"
+  ),
+  Description = c(
+    "Number of reported passengers for each carrier-route-month record.",
+    "Airline route distance measured in miles (scaled per 100 miles in regression models).",
+    "Carrier classification: Major, National, or Regional.",
+    "Reporting month, covering January through July."
+  ),
+  check.names = FALSE
+)
+
+knitr::kable(
+  variables,
+  caption = "Variable Description and Classification",
+  align = c("l", "l", "l", "l")
+)
+```
+
+# Research Question and Hypotheses
+
+**Primary research question.** Is route distance associated with passenger traffic across U.S. airline reporting records during January to July `r study_year`?
+
+-   H0: There is no linear association between route distance and reported passengers (rho = 0).
+-   HA: There is a linear association between route distance and reported passengers (rho is not 0).
+-   Methods: Pearson correlation and simple linear regression; Spearman rank correlation as a check because passenger counts are skewed. Significance level 0.05.
+
+**Additional comparisons (descriptive, from the proposal).**
+
+-   Carrier type: H0: mean log passengers are equal across major, national, and regional carriers; HA: at least one differs (one-way ANOVA with Tukey comparisons).
+-   Month: H0: mean log passengers are equal across the seven months; HA: at least one differs (one-way ANOVA).
+-   Records by month: H0: each month holds 1/7 of the records; HA: at least one share differs (chi-square goodness of fit).
+
+# Summary Statistics and Data Display
+
+```{r summary-stats}
+flights %>%
+  summarise(across(c(passengers, distance),
+                   list(n = ~ n(), mean = mean, sd = sd, median = median, IQR = IQR, min = min, max = max),
+                   .names = "{.col}__{.fn}")) %>%
+  pivot_longer(everything(), names_to = c("Variable", "Statistic"), names_sep = "__") %>%
+  pivot_wider(names_from = Statistic, values_from = value) %>%
+  kable(digits = 1, format.args = list(big.mark = ","),
+        caption = "Descriptive statistics for passengers and route distance") %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r hist-pass}
+ggplot(flights, aes(x = passengers)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  stat_bin(bins = 30, geom = "text",
+           aes(label = after_stat(ifelse(count > 0, comma(count), ""))),
+           angle = 90, hjust = -0.15, size = 2.8) +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Distribution of Reported Passengers per Record", x = "Passengers per record", y = "Number of records") +
+  theme_minimal()
+```
+
+```{r hist-dist}
+ggplot(flights, aes(x = distance)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  stat_bin(bins = 30, geom = "text",
+           aes(label = after_stat(ifelse(count > 0, comma(count), ""))),
+           angle = 90, hjust = -0.15, size = 2.8) +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma, expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Distribution of Route Distance", x = "Route distance (miles)", y = "Number of records") +
+  theme_minimal()
+```
+
+Both variables are right-skewed. Passengers are also bounded between `r pass_min` and `r fmt_n(pass_max)`, which suggests the cleaned file only includes records in that range.
+
+```{r scatter}
+ggplot(flights, aes(x = distance, y = passengers)) +
+  geom_point(alpha = 0.15) +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  scale_x_continuous(labels = comma) +
+  labs(title = "Route Distance and Reported Passengers",
+       subtitle = "Red line: fitted linear trend (an association, not a causal effect)",
+       x = "Route distance (miles)", y = "Passengers per record") +
+  theme_minimal()
+```
+
+# Primary Analysis: Distance and Passengers
+
+## Correlation
+
+```{r cor-table}
+data.frame(
+  Method = c("Pearson", "Spearman"),
+  Coefficient = c(sprintf("%.3f", pear$estimate), sprintf("%.3f", spear$estimate)),
+  `95% CI` = c(paste0(sprintf("%.3f", pear$conf.int[1]), " to ", sprintf("%.3f", pear$conf.int[2])), "not reported"),
+  `p-value` = c(fmt_p(pear$p.value), fmt_p(spear$p.value)),
+  check.names = FALSE
+) %>%
+  kable(caption = "Association between route distance and passengers") %>%
+  kable_styling(full_width = FALSE)
+```
+
+**Result.** Pearson r = `r sprintf("%.3f", pear$estimate)` (95% CI `r sprintf("%.3f", pear$conf.int[1])` to `r sprintf("%.3f", pear$conf.int[2])`), t(`r unname(pear$parameter)`) = `r sprintf("%.2f", pear$statistic)`, p `r fmt_p(pear$p.value)`. Spearman rho = `r sprintf("%.3f", spear$estimate)` (p `r fmt_p(spear$p.value)`). We `r ifelse(pear$p.value < 0.05, "reject", "fail to reject")` H0: there is a statistically significant `r direction(pear$estimate)` association between distance and passengers. The association is `r strength(pear$estimate)`: longer routes tend to have `r ifelse(pear$estimate < 0, "slightly fewer", "slightly more")` passengers per record, but the p-value is small mainly because the sample is very large (n = `r fmt_n(n_total)`). The two methods give the same direction, so the conclusion does not depend on the skewness of passengers.
+
+## Simple linear regression
+
+```{r reg1-table}
+m1_tab %>%
+  transmute(Term = recode(term, `(Intercept)` = "Intercept", distance_100 = "Distance (per 100 miles)"),
+            Estimate = round(estimate, 2), `Std. error` = round(std.error, 2),
+            `95% CI low` = round(conf.low, 2), `95% CI high` = round(conf.high, 2),
+            `p-value` = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value))) %>%
+  kable(caption = "Model 1: passengers ~ distance (per 100 miles)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+The fitted line is: predicted passengers = `r sprintf("%.1f", coef(m1)[["(Intercept)"]])` `r ifelse(slope100 < 0, "-", "+")` `r sprintf("%.2f", abs(slope100))` x (distance / 100 miles).
+
+-   **Slope.** Each additional 100 miles of route distance is associated with `r sprintf("%.1f", abs(slope100))` `r ifelse(slope100 < 0, "fewer", "more")` passengers per record (95% CI `r sprintf("%.2f", m1_tab$conf.low[2])` to `r sprintf("%.2f", m1_tab$conf.high[2])`). That is only about `r sprintf("%.1f", 100 * abs(slope100) / mean(flights$passengers))`% of the average record (`r sprintf("%.0f", mean(flights$passengers))` passengers).
+-   **R-squared.** R-squared = `r sprintf("%.4f", r2_m1)`. Route distance explains about `r sprintf("%.1f", 100 * r2_m1)`% of the variation in passengers per record; `r sprintf("%.1f", 100 * (1 - r2_m1))`% is left unexplained. The relationship is statistically significant but practically very weak.
+
+```{r reg1-diag, fig.height=4.5}
+par(mfrow = c(1, 2))
+plot(m1, which = 1:2)
+par(mfrow = c(1, 1))
+```
+
+**Conditions.** Linearity: the scatterplot shows a very weak trend with a wide spread. Constant variability and normality: the residuals are right-skewed (they range from `r sprintf("%.0f", resid_min)` to `r sprintf("%.0f", resid_max)`), so the normal-residual condition is not well met. Independence: the same carriers and routes appear in several months, so records are not fully independent. Because of these concerns the p-values should be read cautiously, and the Spearman result above supports the same conclusion without the normality assumption.
+
+# Additional Explanatory Variables
+
+## Multiple regression with carrier type and month
+
+```{r reg2-table}
+m2_tab %>%
+  transmute(Term = term %>%
+              str_replace("^distance_100$", "Distance (per 100 miles)") %>%
+              str_replace("^carrier_type", "Carrier: ") %>%
+              str_replace("^month_name", "Month: ") %>%
+              str_replace("^\\(Intercept\\)$", "Intercept"),
+            Estimate = round(estimate, 2),
+            `95% CI low` = round(conf.low, 2), `95% CI high` = round(conf.high, 2),
+            `p-value` = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value))) %>%
+  kable(caption = "Model 2: passengers ~ distance (per 100 miles) + carrier type + month (reference: major carriers, Jan)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+Model 2 has R-squared = `r sprintf("%.3f", r2_m2)` (adjusted `r sprintf("%.3f", adj_m2)`), so distance, carrier type, and month together explain about `r sprintf("%.1f", 100 * r2_m2)`% of the variation in passengers per record, compared with `r sprintf("%.1f", 100 * r2_m1)`% for distance alone. Partial F-tests show that distance (F = `r sprintf("%.1f", F_dist)`, p `r fmt_p(p_dist)`), carrier type (F = `r sprintf("%.1f", F_carrier)`, p `r fmt_p(p_carrier)`), and month (F = `r sprintf("%.1f", F_month)`, p `r fmt_p(p_month)`) `r ifelse(max(p_dist, p_carrier, p_month) < 0.05, "each add significantly to the model", "do not all add significantly to the model")`. Holding the other variables constant, the distance slope is `r sprintf("%.1f", coef(m2)[["distance_100"]])` passengers per 100 miles. R-squared is still low, so most of the variation in passengers is not explained by these three variables.
+
+A log-scale version of the model (passengers are skewed) gives the same message: R-squared = `r sprintf("%.3f", r2_m3)`, and each additional 100 miles is associated with a `r sprintf("%.1f", abs(dist_pct))`% `r ifelse(dist_pct < 0, "decrease", "increase")` in typical passengers.`r log_note`
+
+## Passengers by carrier type
+
+```{r carrier-table}
+carrier_tab %>%
+  transmute(`Carrier type` = carrier_type, Records = records,
+            `Share of records` = percent(record_share, accuracy = 0.1),
+            Mean = round(mean_passengers, 1), SD = round(sd_passengers, 1),
+            Median = median_passengers, IQR = IQR_passengers,
+            `Mean distance (miles)` = round(mean_distance, 0)) %>%
+  kable(format.args = list(big.mark = ","), caption = "Passenger traffic by carrier type") %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r carrier-box}
+ggplot(flights_pos, aes(x = carrier_type, y = passengers, fill = carrier_type)) +
+  geom_boxplot(show.legend = FALSE, alpha = 0.8) +
+  labs(title = "Passengers per Record by Carrier Type", x = "Carrier type", y = "Passengers per record") +
+  theme_minimal()
+```
+
+```{r tukey-table}
+tukey %>%
+  transmute(Comparison = comparison,
+            `Difference in typical passengers (%)` = round(pct_diff, 1),
+            `95% CI low (%)` = round(pct_low, 1), `95% CI high (%)` = round(pct_high, 1),
+            `Adjusted p` = ifelse(`p adj` < 0.001, "< 0.001", sprintf("%.3f", `p adj`))) %>%
+  kable(caption = "Tukey comparisons on log(passengers), shown as percent differences") %>%
+  kable_styling(full_width = FALSE)
+```
+
+A one-way ANOVA on log(passengers) (used because passengers are right-skewed) gives F(`r car_df1`, `r fmt_n(car_df2)`) = `r sprintf("%.1f", car_F)`, p `r fmt_p(car_p)`, eta-squared = `r sprintf("%.3f", car_eta2)`. We reject H0: passengers per record differ by carrier type, with the highest typical values for `r top_carrier` carriers and the lowest for `r low_carrier` carriers. Carrier type explains about `r sprintf("%.1f", 100 * car_eta2)`% of the variation in log passengers. A Kruskal-Wallis test agrees (chi-square = `r sprintf("%.1f", kw_car$statistic)`, df = `r unname(kw_car$parameter)`, p `r fmt_p(kw_car$p.value)`).
+
+## Passengers and records by month
+
+```{r month-table}
+month_tab %>%
+  transmute(Month = month_name, Records = records, `Mean passengers` = round(mean_passengers, 1),
+            `Median passengers` = median_passengers) %>%
+  kable(format.args = list(big.mark = ","), caption = "Records and passengers by month") %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r month-plot}
+ggplot(month_tab, aes(x = month_name, y = mean_passengers, group = 1)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 3) +
+  labs(title = "Mean Passengers per Record by Month", x = "Month", y = "Mean passengers per record") +
+  theme_minimal()
+```
+
+A one-way ANOVA on log(passengers) by month gives F(`r mon_df1`, `r fmt_n(mon_df2)`) = `r sprintf("%.1f", mon_F)`, p `r fmt_p(mon_p)`, eta-squared = `r sprintf("%.3f", mon_eta2)`; the Kruskal-Wallis test gives p `r fmt_p(kw_mon$p.value)`. `r ifelse(mon_p < 0.05, "Passengers per record differ across months, but month explains only a very small share of the variation.", "There is no clear evidence that passengers per record differ across months.")`
+
+For the number of records, the chi-square goodness-of-fit test against equal monthly shares gives chi-square = `r sprintf("%.1f", gof$statistic)`, df = `r unname(gof$parameter)`, p `r fmt_p(gof$p.value)`, with Cohen's w = `r sprintf("%.3f", gof_w)` (`r ifelse(gof_w < 0.1, "below", "at or above")` the "small effect" benchmark of 0.1). `r high_month` has the most records and `r low_month` the fewest; the lower count for `r low_month` may reflect incomplete reporting rather than a real seasonal pattern, and the data cover only seven months.
+
+# Conclusion
+
+**Answer to the research question.** Route distance is `r ifelse(pear$p.value < 0.05, "statistically significantly", "not significantly")` associated with passengers per record (Pearson r = `r sprintf("%.3f", pear$estimate)`, p `r fmt_p(pear$p.value)`; Spearman rho = `r sprintf("%.3f", spear$estimate)`), so we `r ifelse(pear$p.value < 0.05, "reject", "fail to reject")` H0. The association is `r direction(pear$estimate)` but `r strength(pear$estimate)`: distance explains only `r sprintf("%.1f", 100 * r2_m1)`% of the variation in passengers, and each additional 100 miles is associated with about `r sprintf("%.1f", abs(slope100))` `r ifelse(slope100 < 0, "fewer", "more")` passengers per record. Adding carrier type and month raises R-squared to `r sprintf("%.3f", r2_m2)`, and carrier type matters more than month.
+
+**Why this matters.** Distance alone is a poor guide to passenger volume in these records. Planners and analysts should look at carrier type and other route characteristics (for example airport size and demand) when explaining passenger traffic.
+
+**Limitations.**
+
+-   The study is observational, so results show associations and not causes.
+-   Each case is a carrier-route-month record, not a single flight, and the same carriers and routes repeat across months, so independence is not fully met.
+-   Passenger counts in the cleaned file range only from `r pass_min` to `r fmt_n(pass_max)`, so conclusions apply to records in that range.
+-   The data cover seven months of a single year, and the year comes from the repository description because the CSV has no year column.
+-   Very large samples make weak associations statistically significant, so the effect sizes and R-squared matter more than the p-values.
+-   Important drivers of passenger traffic, such as airport size, route demand, and aircraft capacity, are not in the data.
+
+# Data Source and References
+
+[BTS T-100 Dataset](https://www.bts.gov/airline-data-downloads){target="_blank" rel="noopener noreferrer"}
